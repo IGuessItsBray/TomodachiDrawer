@@ -118,6 +118,8 @@ public partial class MainWindow : Window
 
         _telemetry = new TelemetryService();
 
+        RefreshChainQueueUI();
+
         Opened += MainWindow_Opened;
     }
 
@@ -1055,145 +1057,9 @@ public partial class MainWindow : Window
 
             if (uf2Bytes != null && uf2Bytes.Length > 0)
             {
-                var drivePath = UF2Flasher.FindDriveForChip(chip);
-                if (drivePath != null && CanAccessPicoDrive(drivePath))
-                {
-                    // Per Sentry, seems sometimes this still throws for Mac Users in spoite of CanAccessPicoDrive passing so we wrap this up
-                    // Added 2026-06-01 for further debugging in next release.
-                    // THIS SHOULD BE REMOVED ONCE WE FIX THINGS :)
-                    // Also there was a weird one that came in 6 times from 2 users that the target was a directory??
-                    // That might be some bizzaro behaviour so we are matching that as well for more debugging info.
-
-                    bool wroteToFlash = false;
-
-                    try
-                    {
-                        File.WriteAllBytes(Path.Combine(drivePath, "tdld_image.uf2"), uf2Bytes);
-                        wroteToFlash = true;
-                    }
-                    catch (Exception firstEx)
-                        when (firstEx is UnauthorizedAccessException or IOException)
-                    {
-                        // Already we are diverging from expectations because CanAccessPicoDrive returned true... Capturing
-                        SentrySdk.CaptureException(
-                            firstEx,
-                            scope =>
-                            {
-                                scope.SetFingerprint(
-                                    new[]
-                                    {
-                                        "uf2-write",
-                                        "first-attempt-failed",
-                                        firstEx.GetType().Name,
-                                    }
-                                );
-                                scope.Level = SentryLevel.Warning;
-                                scope.SetTag("export.phase", "first-attempt-failed");
-                                scope.SetTag("export.error_type", firstEx.GetType().Name);
-                                scope.SetTag("export.chip", chipName);
-                                scope.SetExtra("uf2_size", uf2Bytes.Length);
-                            }
-                        );
-                        // Leaving a trail.. i think this is useful. will see. all temporary anyhow.
-                        SentrySdk.AddBreadcrumb(
-                            $"First flash write failed ({firstEx.GetType().Name}), showing retry prompt.",
-                            category: "export",
-                            type: "error",
-                            level: BreadcrumbLevel.Warning
-                        );
-
-                        // We'll try again, if we fail again, just prompt to save the file manually.
-                        await ShowMacAccessError(drivePath, true);
-                        // try again
-                        try
-                        {
-                            File.WriteAllBytes(Path.Combine(drivePath, "tdld_image.uf2"), uf2Bytes);
-                            wroteToFlash = true;
-                        }
-                        catch (Exception retryEx)
-                            when (retryEx is UnauthorizedAccessException or IOException)
-                        {
-                            // retry failed too. capture...
-                            SentrySdk.CaptureException(
-                                retryEx,
-                                scope =>
-                                {
-                                    scope.SetFingerprint(
-                                        new[]
-                                        {
-                                            "uf2-write",
-                                            "retry-failed",
-                                            retryEx.GetType().Name,
-                                        }
-                                    );
-                                    scope.Level = SentryLevel.Warning;
-                                    scope.SetTag("export.phase", "retry-failed");
-                                    scope.SetTag("export.error_type", retryEx.GetType().Name);
-                                    scope.SetTag("export.chip", chipName);
-                                    scope.SetExtra("uf2_size", uf2Bytes.Length);
-                                }
-                            );
-
-                            await ShowMessageAsync(
-                                "Still can't write",
-                                "We still can't write to the drive. A save prompt will appear after this prompt to save it somewhere else."
-                                    + "\nYou can drag and drop this .uf2 file onto the RPI-RP2/RP2350 drive manually."
-                            );
-
-                            var outputPath = await UF2SaveFilePicker();
-                            if (outputPath == null)
-                                return;
-
-                            try
-                            {
-                                File.WriteAllBytes(outputPath, uf2Bytes);
-                                AppendLog(
-                                    $"Saved the .uf2 file. Drag and drop it onto the {chipName} drive manually."
-                                );
-                            }
-                            catch (Exception saveEx)
-                                when (saveEx is UnauthorizedAccessException or IOException)
-                            {
-                                // We can't even write where they wanted us to save to >:|
-                                SentrySdk.CaptureException(
-                                    saveEx,
-                                    scope =>
-                                    {
-                                        scope.SetFingerprint(
-                                            new[]
-                                            {
-                                                "uf2-write",
-                                                "manual-save-failed",
-                                                saveEx.GetType().Name,
-                                            }
-                                        );
-                                        scope.Level = SentryLevel.Error;
-                                        scope.SetTag("export.phase", "manual-save-failed");
-                                        scope.SetTag("export.error_type", saveEx.GetType().Name);
-                                        scope.SetTag("export.chip", chipName);
-                                        // output path is only relevant here, its always the RPI device above.
-                                        scope.SetTag(
-                                            "export.path_scrubbed",
-                                            CrashReporter.ScrubText(outputPath) ?? "null"
-                                        );
-                                        scope.SetExtra("uf2_size", uf2Bytes.Length);
-                                    }
-                                );
-                                // at this point we weep, but atleast we don't crash out.
-                                AppendLog(
-                                    "Couldn't save the .uf2 file. Please try saving to a different location."
-                                );
-                            }
-                        }
-                    }
-
-                    if (wroteToFlash)
-                    {
-                        AppendLog(
-                            $"Wrote to {chipName} flash. Unplug it and plug it into the switch without holding any button."
-                        );
-                    }
-                }
+                var (_, userCancelled) = await WriteUf2ToDriveAsync(chip, chipName, uf2Bytes);
+                if (userCancelled)
+                    return;
             }
 
             ReportImageExport(ctx, totalTime, chipName, bucketDecisions);
@@ -1209,6 +1075,161 @@ public partial class MainWindow : Window
             BusyExporting = false;
             exportButton.IsEnabled = true;
         }
+    }
+
+    /// <summary>
+    /// Writes a .uf2 to a connected RP2040/RP2350 drive (with the retry + manual-save
+    /// fallback from the single-image export). Shared by the single-image and chain
+    /// device exports so both behave identically. Returns whether the file landed
+    /// on the drive, and whether the user cancelled the manual save picker (the
+    /// caller should stop without reporting in that case).
+    /// </summary>
+    private async Task<(bool WroteToFlash, bool UserCancelled)> WriteUf2ToDriveAsync(
+        RPChipType chip,
+        string chipName,
+        byte[] uf2Bytes
+    )
+    {
+        var drivePath = UF2Flasher.FindDriveForChip(chip);
+        if (drivePath == null || !CanAccessPicoDrive(drivePath))
+            return (false, false);
+
+        // Per Sentry, seems sometimes this still throws for Mac Users in spoite of CanAccessPicoDrive passing so we wrap this up
+        // Added 2026-06-01 for further debugging in next release.
+        // THIS SHOULD BE REMOVED ONCE WE FIX THINGS :)
+        // Also there was a weird one that came in 6 times from 2 users that the target was a directory??
+        // That might be some bizzaro behaviour so we are matching that as well for more debugging info.
+
+        bool wroteToFlash = false;
+
+        try
+        {
+            File.WriteAllBytes(Path.Combine(drivePath, "tdld_image.uf2"), uf2Bytes);
+            wroteToFlash = true;
+        }
+        catch (Exception firstEx)
+            when (firstEx is UnauthorizedAccessException or IOException)
+        {
+            // Already we are diverging from expectations because CanAccessPicoDrive returned true... Capturing
+            SentrySdk.CaptureException(
+                firstEx,
+                scope =>
+                {
+                    scope.SetFingerprint(
+                        new[]
+                        {
+                            "uf2-write",
+                            "first-attempt-failed",
+                            firstEx.GetType().Name,
+                        }
+                    );
+                    scope.Level = SentryLevel.Warning;
+                    scope.SetTag("export.phase", "first-attempt-failed");
+                    scope.SetTag("export.error_type", firstEx.GetType().Name);
+                    scope.SetTag("export.chip", chipName);
+                    scope.SetExtra("uf2_size", uf2Bytes.Length);
+                }
+            );
+            // Leaving a trail.. i think this is useful. will see. all temporary anyhow.
+            SentrySdk.AddBreadcrumb(
+                $"First flash write failed ({firstEx.GetType().Name}), showing retry prompt.",
+                category: "export",
+                type: "error",
+                level: BreadcrumbLevel.Warning
+            );
+
+            // We'll try again, if we fail again, just prompt to save the file manually.
+            await ShowMacAccessError(drivePath, true);
+            // try again
+            try
+            {
+                File.WriteAllBytes(Path.Combine(drivePath, "tdld_image.uf2"), uf2Bytes);
+                wroteToFlash = true;
+            }
+            catch (Exception retryEx)
+                when (retryEx is UnauthorizedAccessException or IOException)
+            {
+                // retry failed too. capture...
+                SentrySdk.CaptureException(
+                    retryEx,
+                    scope =>
+                    {
+                        scope.SetFingerprint(
+                            new[]
+                            {
+                                "uf2-write",
+                                "retry-failed",
+                                retryEx.GetType().Name,
+                            }
+                        );
+                        scope.Level = SentryLevel.Warning;
+                        scope.SetTag("export.phase", "retry-failed");
+                        scope.SetTag("export.error_type", retryEx.GetType().Name);
+                        scope.SetTag("export.chip", chipName);
+                        scope.SetExtra("uf2_size", uf2Bytes.Length);
+                    }
+                );
+
+                await ShowMessageAsync(
+                    "Still can't write",
+                    "We still can't write to the drive. A save prompt will appear after this prompt to save it somewhere else."
+                        + "\nYou can drag and drop this .uf2 file onto the RPI-RP2/RP2350 drive manually."
+                );
+
+                var outputPath = await UF2SaveFilePicker();
+                if (outputPath == null)
+                    return (false, true);
+
+                try
+                {
+                    File.WriteAllBytes(outputPath, uf2Bytes);
+                    AppendLog(
+                        $"Saved the .uf2 file. Drag and drop it onto the {chipName} drive manually."
+                    );
+                }
+                catch (Exception saveEx)
+                    when (saveEx is UnauthorizedAccessException or IOException)
+                {
+                    // We can't even write where they wanted us to save to >:|
+                    SentrySdk.CaptureException(
+                        saveEx,
+                        scope =>
+                        {
+                            scope.SetFingerprint(
+                                new[]
+                                {
+                                    "uf2-write",
+                                    "manual-save-failed",
+                                    saveEx.GetType().Name,
+                                }
+                            );
+                            scope.Level = SentryLevel.Error;
+                            scope.SetTag("export.phase", "manual-save-failed");
+                            scope.SetTag("export.error_type", saveEx.GetType().Name);
+                            scope.SetTag("export.chip", chipName);
+                            // output path is only relevant here, its always the RPI device above.
+                            scope.SetTag(
+                                "export.path_scrubbed",
+                                CrashReporter.ScrubText(outputPath) ?? "null"
+                            );
+                            scope.SetExtra("uf2_size", uf2Bytes.Length);
+                        }
+                    );
+                    // at this point we weep, but atleast we don't crash out.
+                    AppendLog(
+                        "Couldn't save the .uf2 file. Please try saving to a different location."
+                    );
+                }
+            }
+        }
+
+        if (wroteToFlash)
+        {
+            AppendLog(
+                $"Wrote to {chipName} flash. Unplug it and plug it into the switch without holding any button."
+            );
+        }
+        return (wroteToFlash, false);
     }
 
     private void SetEstimate(TimeSpan time)
@@ -1588,6 +1609,622 @@ public partial class MainWindow : Window
             UpdateESP32UI();
         }
     }
+
+    #region Chain queue (multiple drawings in one export)
+
+    /// <summary>One drawing in the chain queue.</summary>
+    /// <param name="Image">
+    /// The image, already downscaled to 256x256 or smaller. Owned by the queue;
+    /// generation never disposes it (it draws a padded copy instead).
+    /// </param>
+    /// <param name="Name">Name the finished drawing gets in-game (1-12 chars, [a-z0-9]).</param>
+    /// <param name="Type">Palette House type of the canvas this drawing starts on.</param>
+    /// <param name="Settings">
+    /// Routing settings captured when the image was queued. HomeToTopLeft is
+    /// always false for chain items: the cursor starts centered on a fresh
+    /// canvas, and the drawer tracks it from the per-type center offset.
+    /// </param>
+    /// <param name="SourcePath">Original file path (for display).</param>
+    private sealed record ChainItem(
+        SKBitmap Image,
+        string Name,
+        CreationType Type,
+        DrawImageSettings Settings,
+        string SourcePath
+    );
+
+    // The draw queue. Session-only: it is not saved to settings.
+    private readonly List<ChainItem> _chainQueue = [];
+
+    // Guards the name/type editor controls against their own change events
+    // while they are being filled in from the selection.
+    private bool _updatingChainEditor = false;
+
+    // .tdld size of the last generated chain, for the queue status line (-1 = none yet).
+    private int _lastChainTdldBytes = -1;
+
+    private async void AddChainImagesButton_Click(object? sender, RoutedEventArgs e)
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(
+            new FilePickerOpenOptions
+            {
+                Title = "Add Images to Draw Queue",
+                AllowMultiple = true,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("Images")
+                    {
+                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif", "*.webp"],
+                    },
+                    new FilePickerFileType("All Files") { Patterns = ["*.*"] },
+                ],
+            }
+        );
+
+        foreach (var file in files)
+        {
+            var path = file.TryGetLocalPath();
+            if (path == null)
+                continue;
+
+            var bitmap = LoadChainImageBitmap(path);
+            if (bitmap == null)
+                continue; // LoadChainImageBitmap already logged the failure.
+
+            var settings = GetDrawImageSettings();
+            // Chains never home: the cursor starts centered on a fresh canvas.
+            settings.HomeToTopLeft = false;
+            string name = ChainInterlude.DeriveDefaultName(
+                path,
+                _chainQueue.Select(i => i.Name),
+                _chainQueue.Count + 1
+            );
+            _chainQueue.Add(new ChainItem(bitmap, name, CreationType.Anything, settings, path));
+            AppendLog(
+                $"Queued \"{name}\" ({bitmap.Width}x{bitmap.Height}) as Anything — set its name and type in the queue before exporting."
+            );
+        }
+
+        RefreshChainQueueUI();
+        if (_chainQueue.Count > 0 && ChainQueueListBox.SelectedIndex < 0)
+            ChainQueueListBox.SelectedIndex = _chainQueue.Count - 1;
+    }
+
+    // Decodes an image and downscales it to 256x256 or smaller (same rule as the
+    // single-image flow). Returns null on failure (and logs why).
+    private SKBitmap? LoadChainImageBitmap(string path)
+    {
+        if (!File.Exists(path))
+        {
+            AppendLog($"File does not exist..? {path}");
+            return null;
+        }
+
+        var img = SKBitmap.Decode(path);
+        if (img == null)
+        {
+            AppendLog($"Failed to decode image: {path}");
+            return null;
+        }
+
+        if (img.Width > 256 || img.Height > 256)
+        {
+            float scale = Math.Min(256f / img.Width, 256f / img.Height);
+            int newWidth = (int)(img.Width * scale);
+            int newHeight = (int)(img.Height * scale);
+
+            var resized = img.Resize(
+                new SKImageInfo(newWidth, newHeight),
+                new SKSamplingOptions(SKCubicResampler.CatmullRom)
+            );
+            if (resized == null)
+            {
+                img.Dispose();
+                AppendLog($"Failed to resize image: {path}");
+                return null;
+            }
+            img.Dispose();
+            img = resized;
+            AppendLog($"Image resized to {newWidth}x{newHeight}");
+        }
+
+        return img;
+    }
+
+    private void RemoveChainItemButton_Click(object? sender, RoutedEventArgs e)
+    {
+        int idx = ChainQueueListBox.SelectedIndex;
+        if (idx < 0 || idx >= _chainQueue.Count)
+            return;
+
+        var item = _chainQueue[idx];
+        _chainQueue.RemoveAt(idx);
+        item.Image.Dispose();
+        AppendLog($"Removed \"{item.Name}\" from the draw queue.");
+        RefreshChainQueueUI();
+        if (_chainQueue.Count > 0)
+            ChainQueueListBox.SelectedIndex = Math.Min(idx, _chainQueue.Count - 1);
+    }
+
+    private void MoveChainItemUpButton_Click(object? sender, RoutedEventArgs e) =>
+        MoveChainItem(-1);
+
+    private void MoveChainItemDownButton_Click(object? sender, RoutedEventArgs e) =>
+        MoveChainItem(1);
+
+    private void MoveChainItem(int delta)
+    {
+        int idx = ChainQueueListBox.SelectedIndex;
+        int swap = idx + delta;
+        if (idx < 0 || swap < 0 || swap >= _chainQueue.Count)
+            return;
+
+        (_chainQueue[idx], _chainQueue[swap]) = (_chainQueue[swap], _chainQueue[idx]);
+        RefreshChainQueueUI();
+        ChainQueueListBox.SelectedIndex = swap;
+    }
+
+    private void ChainQueueListBox_SelectionChanged(object? sender, SelectionChangedEventArgs e) =>
+        UpdateChainEditor();
+
+    private void ChainNameTextBox_TextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_updatingChainEditor)
+            return;
+        int idx = ChainQueueListBox.SelectedIndex;
+        if (idx < 0 || idx >= _chainQueue.Count)
+            return;
+        _chainQueue[idx] = _chainQueue[idx] with { Name = ChainNameTextBox.Text ?? "" };
+        RefreshChainQueueList();
+    }
+
+    private void ChainTypeComboBox_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingChainEditor)
+            return;
+        int idx = ChainQueueListBox.SelectedIndex;
+        if (idx < 0 || idx >= _chainQueue.Count || ChainTypeComboBox.SelectedIndex < 0)
+            return;
+        _chainQueue[idx] = _chainQueue[idx] with { Type = (CreationType)ChainTypeComboBox.SelectedIndex };
+        var item = _chainQueue[idx];
+        var spec = CreationTypeInfo.GetSpec(item.Type);
+        AppendLog(
+            $"\"{item.Name}\" will be drawn as {CreationTypeInfo.DisplayName(item.Type)} "
+                + $"({spec.Width}x{spec.Height} canvas, center {spec.CenterOffsetX}/{spec.CenterOffsetY})."
+        );
+        RefreshChainQueueList();
+    }
+
+    private void UpdateChainEditor()
+    {
+        int idx = ChainQueueListBox.SelectedIndex;
+        bool hasSelection = idx >= 0 && idx < _chainQueue.Count;
+        ChainNameTextBox.IsEnabled = hasSelection;
+        ChainTypeComboBox.IsEnabled = hasSelection;
+        RemoveChainItemButton.IsEnabled = hasSelection;
+        MoveChainItemUpButton.IsEnabled = hasSelection && idx > 0;
+        MoveChainItemDownButton.IsEnabled = hasSelection && idx < _chainQueue.Count - 1;
+        if (!hasSelection)
+            return;
+
+        var item = _chainQueue[idx];
+        _updatingChainEditor = true;
+        ChainNameTextBox.Text = item.Name;
+        ChainTypeComboBox.SelectedIndex = (int)item.Type;
+        _updatingChainEditor = false;
+    }
+
+    private void RefreshChainQueueList()
+    {
+        int selected = ChainQueueListBox.SelectedIndex;
+        ChainQueueListBox.ItemsSource = _chainQueue
+            .Select(
+                (item, i) =>
+                    $"{i + 1}. {item.Name} [{CreationTypeInfo.DisplayName(item.Type)}] — {Path.GetFileName(item.SourcePath)}"
+            )
+            .ToList();
+        if (selected >= 0 && selected < _chainQueue.Count)
+            ChainQueueListBox.SelectedIndex = selected;
+    }
+
+    private void RefreshChainQueueUI()
+    {
+        RefreshChainQueueList();
+        ChainQueueStatusTextBlock.Text =
+            _chainQueue.Count == 0
+                ? "Queue is empty — add images to chain several drawings into one export."
+                : _lastChainTdldBytes >= 0
+                    ? $"{_chainQueue.Count} image(s) in queue. Last chain .tdld: {_lastChainTdldBytes / 1024.0:F1} KB of 1024 KB."
+                    : $"{_chainQueue.Count} image(s) in queue.";
+        bool hasItems = _chainQueue.Count > 0;
+        ChainExportToDeviceButton.IsEnabled = hasItems && !BusyExporting;
+        ChainExportUF2Button.IsEnabled = hasItems && !BusyExporting;
+        MenuExportChainTDLD.IsEnabled = hasItems && !BusyExporting;
+        UpdateChainEditor();
+    }
+
+    // Used by every chain export, including .tdld export.
+    private async Task<(
+        byte[] tdldBytes,
+        TimeSpan totalTime,
+        List<BucketRouteDecision> bucketDecisions,
+        List<(string Label, int Bytes)> phaseSizes
+    )> GenerateChainedTdldAsync(List<ChainItem> items, string logPrefix)
+    {
+        byte[] tdldBytes = [];
+        TimeSpan totalTime = TimeSpan.MaxValue;
+        var bucketDecisions = new List<BucketRouteDecision>();
+        var phaseSizes = new List<(string Label, int Bytes)>();
+
+        // Shared Cts for cancellation (same pattern as GenerateTdldAsync).
+        _drawCts = new CancellationTokenSource();
+        var token = _drawCts.Token;
+        try
+        {
+            await Task.Run(async () =>
+            {
+                string tempPath = Path.Combine(
+                    Path.GetTempPath(),
+                    $"tdldchain{System.Random.Shared.Next(1000000, 9999999)}.tdld"
+                );
+
+                AppendLog($"{logPrefix} ({Path.GetFileName(tempPath)})");
+                var timingSink = new TimingSink();
+                var version = _currentSettings.SelectedSwitchVersion;
+                var phaseBounds = new List<(string Label, int Start, int End)>();
+
+                for (int i = 0; i < items.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var item = items[i];
+                    var spec = CreationTypeInfo.GetSpec(item.Type);
+
+                    int drawStart = timingSink.InstructionCount;
+                    AppendLog(
+                        $"Chain #{i + 1}/{items.Count}: drawing \"{item.Name}\" "
+                            + $"({item.Image.Width}x{item.Image.Height} -> {spec.Width}x{spec.Height} "
+                            + $"{CreationTypeInfo.DisplayName(item.Type)} canvas, "
+                            + $"center {spec.CenterOffsetX}/{spec.CenterOffsetY})..."
+                    );
+                    using var canvasBitmap = ChainImagePrep.FitAndPadToCanvas(item.Image, spec);
+
+                    var drawer = new CanvasDrawer(timingSink, version, AppendLog);
+                    drawer.OnBucketDecision = bucketDecisions.Add;
+                    // The cursor starts centered on a fresh canvas; route from there.
+                    drawer.CursorStartX = spec.CenterOffsetX;
+                    drawer.CursorStartY = spec.CenterOffsetY;
+                    if (i == 0)
+                        drawer.ConnectAndConfirmController();
+                    await drawer.DrawImage(canvasBitmap, item.Settings, token);
+                    phaseBounds.Add(($"#{i + 1} {item.Name} (draw)", drawStart, timingSink.InstructionCount));
+
+                    if (i < items.Count - 1)
+                    {
+                        int interludeStart = timingSink.InstructionCount;
+                        ChainInterlude.WriteFullInterlude(
+                            timingSink,
+                            item.Name,
+                            items[i + 1].Type,
+                            version
+                        );
+                        phaseBounds.Add(
+                            (
+                                $"interlude after #{i + 1} (save + start {CreationTypeInfo.DisplayName(items[i + 1].Type)})",
+                                interludeStart,
+                                timingSink.InstructionCount
+                            )
+                        );
+                    }
+                    else
+                    {
+                        // Last drawing: save it, don't start another one.
+                        int saveStart = timingSink.InstructionCount;
+                        ChainInterlude.WriteSaveHalf(timingSink, item.Name, version);
+                        phaseBounds.Add(
+                            ($"final save ({item.Name})", saveStart, timingSink.InstructionCount)
+                        );
+                    }
+                }
+
+                AppendLog($"Chain routing complete, total time is: {timingSink.TotalTime.TotalSeconds}s");
+
+                var fileSink = new FileControllerSink(tempPath);
+                timingSink.ReplayTo(fileSink);
+                fileSink.Dispose();
+
+                tdldBytes = File.ReadAllBytes(tempPath);
+
+#if !DEBUG
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+#endif
+                totalTime = timingSink.TotalTime;
+
+                // Per-phase size breakdown. Each phase is replayed into its own sink
+                // and measured; subtract the 6-byte header + 1-byte EOF that sink
+                // adds so the parts sum to the real total.
+                foreach (var (label, start, end) in phaseBounds)
+                {
+                    string phasePath = Path.Combine(
+                        Path.GetTempPath(),
+                        $"tdldphase{System.Random.Shared.Next(1000000, 9999999)}.tdld"
+                    );
+                    var phaseSink = new FileControllerSink(phasePath);
+                    timingSink.ReplayRangeTo(phaseSink, start, end - start);
+                    phaseSink.Dispose();
+                    int bytes = Math.Max(0, (int)new FileInfo(phasePath).Length - 7);
+                    phaseSizes.Add((label, bytes));
+                    File.Delete(phasePath);
+                }
+            });
+        }
+        finally
+        {
+            _drawCts.Dispose();
+            _drawCts = null;
+        }
+
+        const int MaxTdldBytes = 1 * 1024 * 1024;
+        if (tdldBytes.Length > MaxTdldBytes)
+        {
+            string breakdown = string.Join(
+                "\n",
+                phaseSizes.Select(p => $"  {p.Label}: {p.Bytes / 1024.0:F1} KB")
+            );
+            throw new InvalidOperationException(
+                $"Chain .tdld is {tdldBytes.Length / 1024.0:F1} KB, over the 1 MiB board limit. "
+                    + "Drop an image or simplify one and try again.\nBreakdown:\n"
+                    + breakdown
+            );
+        }
+
+        return (tdldBytes, totalTime, bucketDecisions, phaseSizes);
+    }
+
+    private async Task<(
+        byte[] tdldBytes,
+        byte[]? uf2Bytes,
+        TimeSpan totalTime,
+        List<BucketRouteDecision> bucketDecisions,
+        List<(string Label, int Bytes)> phaseSizes
+    )> GenerateChainedUF2Async(RPChipType chip, List<ChainItem> items, string logPrefix)
+    {
+        var (tdldBytes, totalTime, bucketDecisions, phaseSizes) = await GenerateChainedTdldAsync(
+            items,
+            logPrefix
+        );
+        var uf2Bytes = await Task.Run(() => UF2Flasher.BuildTDLDUF2(tdldBytes, chip));
+        return (tdldBytes, uf2Bytes, totalTime, bucketDecisions, phaseSizes);
+    }
+
+    // Validates the queue for export. Returns a snapshot of the items, or false
+    // (after telling the user what to fix).
+    private bool ValidateChainQueue(out List<ChainItem> items)
+    {
+        items = _chainQueue.ToList();
+        if (items.Count == 0)
+        {
+            _ = ShowMessageAsync(
+                "Draw queue is empty",
+                "Add at least one image to the Draw Queue first (Add Images...)."
+            );
+            return false;
+        }
+
+        var seen = new HashSet<string>();
+        foreach (var item in items)
+        {
+            string? error = ChainInterlude.ValidateName(item.Name);
+            if (error != null)
+            {
+                _ = ShowMessageAsync(
+                    "Bad chain name",
+                    $"{error}\n\nFix the name for \"{Path.GetFileName(item.SourcePath)}\" in the queue "
+                        + "(names must be 1-12 lowercase letters or digits)."
+                );
+                return false;
+            }
+            if (!seen.Add(item.Name))
+            {
+                _ = ShowMessageAsync(
+                    "Duplicate chain name",
+                    $"Two queued images are both named \"{item.Name}\". Give each drawing a "
+                        + "different name — the game may reject duplicates."
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void ReportChainExport(
+        List<ChainItem> items,
+        TimeSpan totalTime,
+        string deviceName,
+        List<BucketRouteDecision> bucketDecisions
+    )
+    {
+        string quantizerName = ColourMatcherComboBox.SelectedItem!.ToString()!;
+        int? colourLimit =
+            quantizerName == "Arbitrary" ? (int)(ColourLimitUpDown.Value ?? 32) : (int?)null;
+
+        foreach (var item in items)
+        {
+            using var snapshot = item.Image.Copy();
+            var ctx = new ExportContext(
+                snapshot,
+                item.Settings,
+                CountDistinctColours(item.Image),
+                item.Image.Width,
+                item.Image.Height,
+                quantizerName,
+                colourLimit
+            );
+            ReportImageExport(ctx, totalTime, deviceName, bucketDecisions);
+        }
+    }
+
+    private void LogChainSizes(List<(string Label, int Bytes)> phaseSizes, int totalBytes)
+    {
+        _lastChainTdldBytes = totalBytes;
+        AppendLog($"Chain .tdld: {totalBytes / 1024.0:F1} KB of 1024 KB.");
+        foreach (var (label, bytes) in phaseSizes)
+            AppendLog($"  {label}: {bytes / 1024.0:F1} KB");
+    }
+
+    private async void ExportChainToDeviceButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (BusyExporting || !ValidateChainQueue(out var items))
+            return;
+
+        if (!EnsureSwitchVersionSelected())
+            return;
+
+        const RPChipType chip = RPChipType.RP2040;
+        var firstType = CreationTypeInfo.DisplayName(items[0].Type);
+        AppendLog(
+            $"Chain export: open a blank {firstType} canvas in the Palette House first "
+                + "(fresh canvas — the cursor starts centered), then plug the board in once this writes."
+        );
+
+        BusyExporting = true;
+        ChainExportToDeviceButton.IsEnabled = false;
+
+        try
+        {
+            var (tdldBytes, uf2Bytes, totalTime, bucketDecisions, phaseSizes) =
+                await GenerateChainedUF2Async(chip, items, "Exporting chain to RP2040 flash");
+
+            if (uf2Bytes != null && uf2Bytes.Length > 0)
+            {
+                var (_, userCancelled) = await WriteUf2ToDriveAsync(chip, "RP2040", uf2Bytes);
+                if (userCancelled)
+                    return;
+            }
+
+            LogChainSizes(phaseSizes, tdldBytes.Length);
+            ReportChainExport(items, totalTime, "RP2040", bucketDecisions);
+            SetEstimate(totalTime);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Chain draw cancelled.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            await ShowMessageAsync("Chain export failed", ex.Message);
+            AppendLog($"Chain export failed: {ex.Message}");
+        }
+        finally
+        {
+            BusyExporting = false;
+            RefreshChainQueueUI();
+        }
+    }
+
+    private async void ExportChainUF2Button_Click(object? sender, RoutedEventArgs e)
+    {
+        if (BusyExporting || !ValidateChainQueue(out var items))
+            return;
+
+        if (!EnsureSwitchVersionSelected())
+            return;
+
+        var outputPath = await UF2SaveFilePicker();
+        if (outputPath == null)
+            return;
+
+        const RPChipType chip = RPChipType.RP2040;
+        BusyExporting = true;
+        ChainExportUF2Button.IsEnabled = false;
+
+        try
+        {
+            var (tdldBytes, uf2Bytes, totalTime, bucketDecisions, phaseSizes) =
+                await GenerateChainedUF2Async(chip, items, "Exporting chain to UF2");
+
+            if (uf2Bytes != null && uf2Bytes.Length > 0)
+            {
+                File.WriteAllBytes(outputPath, uf2Bytes);
+                AppendLog($"Saved chain UF2 to {outputPath}");
+            }
+
+            LogChainSizes(phaseSizes, tdldBytes.Length);
+            ReportChainExport(items, totalTime, "RP2040", bucketDecisions);
+            SetEstimate(totalTime);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Chain draw cancelled.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            await ShowMessageAsync("Chain export failed", ex.Message);
+            AppendLog($"Chain export failed: {ex.Message}");
+        }
+        finally
+        {
+            BusyExporting = false;
+            RefreshChainQueueUI();
+        }
+    }
+
+    private async void ExportChainTDLDMenuItem_Click(object? sender, RoutedEventArgs e)
+    {
+        if (BusyExporting || !ValidateChainQueue(out var items))
+            return;
+
+        if (!EnsureSwitchVersionSelected())
+            return;
+
+        var file = await StorageProvider.SaveFilePickerAsync(
+            new FilePickerSaveOptions
+            {
+                Title = "Save chain .tdld",
+                DefaultExtension = "tdld",
+                FileTypeChoices =
+                [
+                    new FilePickerFileType("TDLD image") { Patterns = ["*.tdld"] },
+                    new FilePickerFileType("All Files") { Patterns = ["*.*"] },
+                ],
+            }
+        );
+
+        var outputPath = file?.TryGetLocalPath();
+        if (outputPath == null)
+            return;
+
+        MenuExportChainTDLD.IsEnabled = false;
+        BusyExporting = true;
+        try
+        {
+            var (tdldBytes, totalTime, bucketDecisions, phaseSizes) =
+                await GenerateChainedTdldAsync(items, $"Exporting chain TDLD to {outputPath}");
+
+            File.WriteAllBytes(outputPath, tdldBytes);
+            AppendLog($"Saved chain TDLD to {outputPath}");
+
+            LogChainSizes(phaseSizes, tdldBytes.Length);
+            ReportChainExport(items, totalTime, "tdld", bucketDecisions);
+            SetEstimate(totalTime);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Chain draw cancelled.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            await ShowMessageAsync("Chain export failed", ex.Message);
+            AppendLog($"Chain export failed: {ex.Message}");
+        }
+        finally
+        {
+            BusyExporting = false;
+            RefreshChainQueueUI();
+        }
+    }
+
+    #endregion
 
     private static string GetBaseFirmwareFilePath(RPChipType chip)
     {

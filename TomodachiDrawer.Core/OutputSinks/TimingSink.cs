@@ -40,43 +40,65 @@ namespace TomodachiDrawer.Core.OutputSinks
         public double TotalMilliseconds => _totalMilliseconds;
         public double TotalSeconds => _totalMilliseconds / 1000.0;
 
+        /// <summary>Number of recorded instructions (used to mark phase boundaries in a chain).</summary>
+        public int InstructionCount => _log.Count;
+
         public void ReplayTo(ISwitchOutput target)
         {
-            foreach (var i in _log)
+            ReplayRangeTo(target, 0, _log.Count);
+        }
+
+        /// <summary>
+        /// Replays a slice of the recorded instructions (see <see cref="InstructionCount"/>).
+        /// Lets a chain measure each drawing's / interlude's share of the final file.
+        /// </summary>
+        public void ReplayRangeTo(ISwitchOutput target, int startIndex, int count)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(startIndex);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if (startIndex + count > _log.Count)
+                throw new ArgumentOutOfRangeException(
+                    nameof(count),
+                    "Range extends past the recorded instructions."
+                );
+            for (int i = startIndex; i < startIndex + count; i++)
+                ReplayOne(target, _log[i]);
+        }
+
+        private static void ReplayOne(ISwitchOutput target, Instruction i)
+        {
+            switch (i.Op)
             {
-                switch (i.Op)
-                {
-                    case Op.Press:
-                        target.Press(i.Button);
-                        break;
-                    case Op.Release:
-                        target.Release(i.Button);
-                        break;
-                    case Op.DPadPress:
-                        target.Press(i.DPad);
-                        break;
-                    case Op.DPadRelease:
-                        target.Release(i.DPad);
-                        break;
-                    case Op.ReleaseAll:
-                        target.ReleaseAll();
-                        break;
-                    case Op.SetStick:
-                        target.SetStick(i.Stick, i.Value);
-                        break;
-                    case Op.Delay:
-                        target.Delay(i.A);
-                        break;
-                    case Op.Tap:
-                        target.Tap(i.Button, i.A, i.B);
-                        break;
-                    case Op.TapDPad:
-                        target.Tap(i.DPad, i.A, i.B);
-                        break;
-                    case Op.TapStick:
-                        target.TapStick(i.Stick, i.Value, i.A, i.B);
-                        break;
-                }
+                case Op.Press:
+                    target.Press(i.Button);
+                    break;
+                case Op.Release:
+                    target.Release(i.Button);
+                    break;
+                case Op.DPadPress:
+                    target.Press(i.DPad);
+                    break;
+                case Op.DPadRelease:
+                    target.Release(i.DPad);
+                    break;
+                case Op.ReleaseAll:
+                    target.ReleaseAll();
+                    break;
+                case Op.SetStick:
+                    target.SetStick(i.Stick, i.Value);
+                    break;
+                case Op.Delay:
+                    target.Delay(i.A);
+                    break;
+                case Op.Tap:
+                    target.Tap(i.Button, i.A, i.B);
+                    break;
+                case Op.TapDPad:
+                    target.Tap(i.DPad, i.A, i.B);
+                    break;
+                case Op.TapStick:
+                    target.TapStick(i.Stick, i.Value, i.A, i.B);
+                    break;
             }
         }
 

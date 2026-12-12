@@ -22,6 +22,21 @@ namespace TomodachiDrawer.Core
         private int _cursorX = 0;
         private int _cursorY = 0;
 
+        /// <summary>
+        /// Canvas position the physical cursor starts at when <see cref="DrawImage"/>
+        /// begins. Default (0, 0): the top-left corner, which is where the cursor
+        /// is after homing or manual setup (the single-image flow). A chained
+        /// drawing starts centered on a fresh canvas, so the chain sets this to
+        /// the per-type center offset (e.g. 129, 129 on the 256 canvas — see
+        /// <see cref="CreationTypeInfo"/>). The router is delta-based, so this
+        /// is the only thing that has to change: every move is measured from
+        /// wherever the cursor actually starts.
+        /// </summary>
+        public int CursorStartX { get; set; } = 0;
+
+        /// <summary>See <see cref="CursorStartX"/>.</summary>
+        public int CursorStartY { get; set; } = 0;
+
         private readonly ISwitchOutput _realOutput;
         private readonly ColourPalette _palette;
         private readonly CanvasToolbar _toolbar;
@@ -110,6 +125,19 @@ namespace TomodachiDrawer.Core
             {
                 _log("Homing to top left");
                 _toolbar.HomeCanvasToTopLeft(_realOutput);
+                // Homing puts the physical cursor at (0, 0); track that.
+                _cursorX = 0;
+                _cursorY = 0;
+            }
+            else
+            {
+                // No homing: the physical cursor is wherever the caller left it.
+                // The single-image flow puts it at (0, 0); a chained drawing
+                // starts centered on a fresh canvas (CursorStart = per-type
+                // center offset). Never home by overshooting: the cursor can be
+                // moved OFF the canvas and then can't draw.
+                _cursorX = CursorStartX;
+                _cursorY = CursorStartY;
             }
 
             // If the image is 256x256 and has no transparent pixels at all we can use the bucket tool

@@ -40,6 +40,13 @@
           ToolTip.Tip="Saves the raw .tdld binary macro file. Useful for other firmware implementations created by others (Like the Flipper Zero) or debugging."
           Click="ExportTDLDButton_Click"
         />
+        <MenuItem
+          x:Name="MenuExportChainTDLD"
+          Header="Export Chain to .tdld..."
+          IsEnabled="False"
+          ToolTip.Tip="Saves the queued chain as a raw .tdld binary macro file. Useful for debugging the chain."
+          Click="ExportChainTDLDMenuItem_Click"
+        />
         <MenuItem Header="_Save Preview..." Click="MenuSavePreview_Click" />
         <Separator />
         <MenuItem Header="_Exit" Click="MenuExit_Click" />
@@ -156,6 +163,7 @@
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
           <RowDefinition Height="*" />
           <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
@@ -214,6 +222,111 @@
           </StackPanel>
         </Border>
         <Border Grid.Row="2" Classes="group" Margin="0,0,0,6">
+          <StackPanel Spacing="6">
+            <TextBlock
+              Classes="header"
+              Text="Draw Queue — chain several drawings into one export"
+            />
+            <Grid ColumnDefinitions="*,*,Auto,Auto" ColumnSpacing="4">
+              <Button
+                Grid.Column="0"
+                x:Name="AddChainImagesButton"
+                Content="Add Images..."
+                HorizontalAlignment="Stretch"
+                Click="AddChainImagesButton_Click"
+              />
+              <Button
+                Grid.Column="1"
+                x:Name="RemoveChainItemButton"
+                Content="Remove"
+                IsEnabled="False"
+                HorizontalAlignment="Stretch"
+                Click="RemoveChainItemButton_Click"
+              />
+              <Button
+                Grid.Column="2"
+                x:Name="MoveChainItemUpButton"
+                Content="↑"
+                Width="32"
+                IsEnabled="False"
+                ToolTip.Tip="Move selected image earlier in the chain"
+                Click="MoveChainItemUpButton_Click"
+              />
+              <Button
+                Grid.Column="3"
+                x:Name="MoveChainItemDownButton"
+                Content="↓"
+                Width="32"
+                IsEnabled="False"
+                ToolTip.Tip="Move selected image later in the chain"
+                Click="MoveChainItemDownButton_Click"
+              />
+            </Grid>
+            <ListBox
+              x:Name="ChainQueueListBox"
+              Height="104"
+              SelectionChanged="ChainQueueListBox_SelectionChanged"
+            />
+            <Grid ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="6">
+              <TextBlock Grid.Column="0" Text="Name:" VerticalAlignment="Center" />
+              <TextBox
+                Grid.Column="1"
+                x:Name="ChainNameTextBox"
+                IsEnabled="False"
+                MaxLength="12"
+                ToolTip.Tip="Name the finished drawing gets in-game. Lowercase letters a-z and digits 0-9 only, max 12 characters."
+                TextChanged="ChainNameTextBox_TextChanged"
+              />
+              <TextBlock Grid.Column="2" Text="Type:" VerticalAlignment="Center" />
+              <ComboBox
+                Grid.Column="3"
+                x:Name="ChainTypeComboBox"
+                IsEnabled="False"
+                HorizontalAlignment="Stretch"
+                SelectionChanged="ChainTypeComboBox_SelectionChanged"
+              >
+                <ComboBoxItem>Anything</ComboBoxItem>
+                <ComboBoxItem>Books</ComboBoxItem>
+                <ComboBoxItem>Music</ComboBoxItem>
+                <ComboBoxItem>Videos</ComboBoxItem>
+                <ComboBoxItem>Video Games</ComboBoxItem>
+                <ComboBoxItem>Pets</ComboBoxItem>
+              </ComboBox>
+            </Grid>
+            <TextBlock
+              x:Name="ChainQueueStatusTextBlock"
+              FontSize="11"
+              Foreground="Gray"
+              TextWrapping="Wrap"
+              Text="Queue is empty — add images to chain several drawings into one export."
+            />
+            <Grid ColumnDefinitions="*,*">
+              <Button
+                Grid.Column="0"
+                x:Name="ChainExportToDeviceButton"
+                Content="Export Chain To RP2040!"
+                IsEnabled="False"
+                FontWeight="Bold"
+                HorizontalAlignment="Stretch"
+                Margin="2,0,2,0"
+                ToolTip.Tip="Chains every queued image into one file — the board saves each finished drawing, starts the next one, and draws it. Open a blank canvas of the first image's type first (the cursor starts centered); base firmware must be flashed first!"
+                Click="ExportChainToDeviceButton_Click"
+              />
+              <Button
+                Grid.Column="1"
+                x:Name="ChainExportUF2Button"
+                Content="Export Chain to .UF2"
+                IsEnabled="False"
+                FontWeight="Bold"
+                HorizontalAlignment="Stretch"
+                Margin="2,0,2,0"
+                ToolTip.Tip="Saves the chained drawings as a .uf2 file for manual transfer. Drag and drop it onto the RPI-RP2 drive."
+                Click="ExportChainUF2Button_Click"
+              />
+            </Grid>
+          </StackPanel>
+        </Border>
+        <Border Grid.Row="3" Classes="group" Margin="0,0,0,6">
           <DockPanel>
             <TextBlock DockPanel.Dock="Top" Classes="header" Text="Log" />
             <TextBox
@@ -225,7 +338,7 @@
             />
           </DockPanel>
         </Border>
-        <DockPanel Grid.Row="3" Margin="2,0,2,6">
+        <DockPanel Grid.Row="4" Margin="2,0,2,6">
           <Button
             DockPanel.Dock="Right"
             x:Name="CancelDrawButton"
@@ -244,7 +357,7 @@
             VerticalAlignment="Center"
           />
         </DockPanel>
-        <Border Grid.Row="4" Classes="group">
+        <Border Grid.Row="5" Classes="group">
           <TabControl x:Name="ChipTabControl">
             <TabItem x:Name="RP2040Tab" Header="RP2040">
               <StackPanel Spacing="5" Margin="0,4,0,0">

@@ -58,11 +58,35 @@ namespace TomodachiDrawer.Core
             return best;
         }
 
+        /// <summary>Index of the point nearest (tx, ty), optionally excluding one
+        /// index. Chebyshev distance, same as the router's cost metric.</summary>
+        private static int IndexNearestTo(CanvasPoint[] points, int tx, int ty, int exclude = -1)
+        {
+            int best = -1;
+            int bestDist = int.MaxValue;
+            for (int i = 0; i < points.Length; i++)
+            {
+                if (i == exclude)
+                    continue;
+                int d = Math.Max(Math.Abs(points[i].X - tx), Math.Abs(points[i].Y - ty));
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
         // Held Karp TSP solver.
         // This is for brute-force-ish solving low point count things 100% optimally, really quickly.
         // as opposed to dealing with the N! problem.
         // https://rosettacode.org/wiki/Held%E2%80%93Karp_algorithm#C# (GNU Free Document License 1.3)
-        private List<CanvasPoint> HeldKarpRoute(CanvasPoint[] points)
+        // <param name="endIndex">Optional index into <paramref name="points"/> the route must
+        // end at (the DP already prices every end, so forcing one is free). -1 keeps the
+        // cheapest end. Used for bucket-filled layers: end at the outline point nearest
+        // the bucket click, so the pre-click travel is a handful of moves.</param>
+        private List<CanvasPoint> HeldKarpRoute(CanvasPoint[] points, int endIndex = -1)
         {
             var sw = Stopwatch.StartNew();
             int n = points.Length;
@@ -120,17 +144,27 @@ namespace TomodachiDrawer.Core
                 }
             }
 
-            // we don't return to the start, so just take the cheapest end city
+            // we don't return to the start, so just take the cheapest end city — unless
+            // the caller pinned the end (bucket layers: end nearest the click).
             int fullMask = subsetCount - 1;
             int minCost = INFINITY;
             int lastCity = 0;
-            for (int j = 1; j < n; j++)
+            if (endIndex >= 0)
             {
-                int cost = dp[fullMask, j];
-                if (cost < minCost)
+                // Map the points-index onto the cities array: cities[0] is the
+                // start point, the rest follow the original order skipping it.
+                lastCity = endIndex < start ? endIndex + 1 : endIndex;
+            }
+            else
+            {
+                for (int j = 1; j < n; j++)
                 {
-                    minCost = cost;
-                    lastCity = j;
+                    int cost = dp[fullMask, j];
+                    if (cost < minCost)
+                    {
+                        minCost = cost;
+                        lastCity = j;
+                    }
                 }
             }
 
@@ -161,7 +195,12 @@ namespace TomodachiDrawer.Core
 
         /// <summary>Greedy nearest-neighbour routing. Last-resort fallback for when OrTools returns no
         /// solution at all (very large layers). THIS IS NOT OPTIMAL!!, but should still be better than snaking</summary>
-        private List<CanvasPoint> NearestNeighbourRoute(List<CanvasPoint> inputPoints)
+        /// <param name="endIndex">Optional index into <paramref name="inputPoints"/> the route
+        /// must end at. The greedy run starts there and the result is reversed, so the
+        /// route ends at that point. -1 keeps the existing behaviour (start nearest
+        /// the cursor). Used for bucket-filled layers: end at the outline point
+        /// nearest the bucket click.</param>
+        private List<CanvasPoint> NearestNeighbourRoute(List<CanvasPoint> inputPoints, int endIndex = -1)
         {
 #if DEBUG
             var sw = Stopwatch.StartNew();
@@ -181,7 +220,12 @@ namespace TomodachiDrawer.Core
             }
 
             // We are just going to go to the nearest point repeatedly.
-            var currentIndex = NearestIndexToCursor(points);
+            // With a pinned end, run the greedy from that end and reverse:
+            // the route then ends at the pinned point (entry pays whatever
+            // the greedy's far end costs — this is only the fallback path).
+            var currentIndex = endIndex >= 0
+                ? endIndex
+                : NearestIndexToCursor(points);
             ordered.Add(points[currentIndex]);
             var visited = new bool[points.Length];
             visited[currentIndex] = true;
@@ -211,6 +255,9 @@ namespace TomodachiDrawer.Core
                 ordered.Add(points[nearestIndex]);
                 currentIndex = nearestIndex;
             }
+
+            if (endIndex >= 0)
+                ordered.Reverse();
 #if DEBUG
             sw.Stop();
             _log($"\tNearest-neighbour TSP took {sw.ElapsedMilliseconds}ms");
@@ -222,7 +269,19 @@ namespace TomodachiDrawer.Core
         /// <summary>Routes a set of points into a draw order. Brute-forced for tiny layers, OrTools for the
         /// rest, with a nearest-neighbour fallback if OrTools returns no solution (huge layers). Always
         /// returns a usable route.</summary>
-        private List<CanvasPoint> PerformTSP(List<CanvasPoint> inputPoints, float timeLimitSeconds)
+        /// <param name="endNear">Optional anchor the route must end next to: the route ends at
+        /// the point in <paramref name="inputPoints"/> nearest this anchor (never the
+        /// start point). Bucket-filled layers pass their bucket click here, so the
+        /// outline ends adjacent to the click and the pre-click travel is a handful
+        /// of moves instead of a cross-canvas run the game drops inputs on
+        /// (Dec 13 2026: chain outline ended at (126,142), 140 moves from the
+        /// click at (0,2), and the bucket never fired). Null keeps the old
+        /// behaviour (cheapest end, start nearest the cursor).</param>
+        private List<CanvasPoint> PerformTSP(
+            List<CanvasPoint> inputPoints,
+            float timeLimitSeconds,
+            CanvasPoint? endNear = null
+        )
         {
             var points = inputPoints.ToArray();
 
@@ -231,12 +290,31 @@ namespace TomodachiDrawer.Core
 
             // Small enough to solve exactly - faster and better than the heuristic, and dodges the
             // improvement limit being flaky on tiny instances.
-            if (points.Length <= ExactMaxPoints)
-                return HeldKarpRoute(points);
-
             int closestPointIndex = NearestIndexToCursor(points);
+            int endIndex = -1;
+            if (endNear.HasValue)
+            {
+                // Never the start point: a path can't start and end on the same
+                // point, and the end must be a distinct outline point.
+                endIndex = IndexNearestTo(
+                    points,
+                    endNear.Value.X,
+                    endNear.Value.Y,
+                    exclude: closestPointIndex
+                );
+            }
 
-            using var manager = new RoutingIndexManager(points.Length, 1, closestPointIndex);
+            if (points.Length <= ExactMaxPoints)
+                return HeldKarpRoute(points, endIndex);
+
+            using var manager = endIndex >= 0
+                ? new RoutingIndexManager(
+                    points.Length,
+                    1,
+                    [closestPointIndex],
+                    [endIndex]
+                )
+                : new RoutingIndexManager(points.Length, 1, closestPointIndex);
             using var routing = new RoutingModel(manager);
 
             int transitCallbackIndex = routing.RegisterTransitCallback(
@@ -296,7 +374,7 @@ namespace TomodachiDrawer.Core
                     $"\tTSP found no solution for {points.Length} pts in {sw.ElapsedMilliseconds}ms, "
                         + "falling back to nearest-neighbour."
                 );
-                return NearestNeighbourRoute(inputPoints);
+                return NearestNeighbourRoute(inputPoints, endIndex);
             }
 
             float timeLimitMs = timeLimitSeconds * 1000.0f;

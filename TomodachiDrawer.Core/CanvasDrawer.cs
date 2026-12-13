@@ -406,6 +406,43 @@ namespace TomodachiDrawer.Core
             if (!settings.DisableLargeBrush)
                 DetectUniformAreas(l, width, height, quiet: true);
 
+            // Bucket anchor: the click this layer's outline should end next
+            // to. Dec 13 2026: the chain's outline ended at (126,142), 140
+            // moves from the click at (0,2), and the game drops inputs on
+            // that cross-canvas run, so the bucket never fires. The single
+            // homes to top-left first, so its outline ends adjacent to the
+            // click. Pick the click nearest the outline; the stamp and
+            // fine-detail routes are then constrained to end at the route
+            // point nearest that click (see PerformTSP endNear), so the
+            // pre-click travel is a handful of moves. The click point itself
+            // is NOT moved: (0,2) is proven to fill on hardware.
+            // Computed after DetectUniformAreas, so the anchor is measured
+            // against the final outline/stamp points. Null when the layer
+            // has no outline at all (pure bucket layer) — then the click
+            // TSP already starts at the click nearest the cursor.
+            CanvasPoint? bucketAnchor = null;
+            if (clicks > 0)
+            {
+                var routePoints = l.FineDetailPoints.ToList();
+                if (l.StampsBySize is not null)
+                    foreach (var stampCenters in l.StampsBySize.Values)
+                        routePoints.AddRange(stampCenters);
+
+                if (routePoints.Count > 0)
+                {
+                    int bestDist = int.MaxValue;
+                    foreach (var c in l.BucketClicks)
+                    {
+                        int d = NearestPointDistance(c, routePoints);
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            bucketAnchor = c;
+                        }
+                    }
+                }
+            }
+
             var sink = new TimingSink();
             var summary = new List<string>();
 
@@ -427,7 +464,7 @@ namespace TomodachiDrawer.Core
                         tspTime = 1.5f;
                     else if (pointCount > 100)
                         tspTime = 1.0f;
-                    var optimizedRoute = PerformTSP(dumbRoute, tspTime); // half a sec per stamp size per colour is prob reasonable?
+                    var optimizedRoute = PerformTSP(dumbRoute, tspTime, bucketAnchor); // half a sec per stamp size per colour is prob reasonable?
 
                     foreach (var point in optimizedRoute)
                     {
@@ -451,21 +488,32 @@ namespace TomodachiDrawer.Core
                 int savedX = _cursorX;
                 int savedY = _cursorY;
 
+                // The snake's end can't be constrained to the bucket click
+                // without a rewrite, so bucket-filled layers always use the
+                // endpoint-constrained TSP above. The snake only wins the
+                // race when it is faster; a short pre-click travel matters
+                // more than those seconds.
                 var snakeSink = new TimingSink();
-                FineDetailSnake(snakeSink, l);
+                int afterSnakeX = savedX;
+                int afterSnakeY = savedY;
+                if (clicks == 0)
+                {
+                    FineDetailSnake(snakeSink, l);
 
-                int afterSnakeX = _cursorX;
-                int afterSnakeY = _cursorY;
+                    afterSnakeX = _cursorX;
+                    afterSnakeY = _cursorY;
 
-                _cursorX = savedX;
-                _cursorY = savedY;
+                    _cursorX = savedX;
+                    _cursorY = savedY;
+                }
 
                 var tspSink = new TimingSink();
-                FineDetailTsp(tspSink, l, settings.TSPTimeLimit);
+                FineDetailTsp(tspSink, l, settings.TSPTimeLimit, bucketAnchor);
 
                 bool tspHasSolution = tspSink.TotalMilliseconds > 0;
                 bool usedSnake =
-                    !tspHasSolution || snakeSink.TotalMilliseconds <= tspSink.TotalMilliseconds;
+                    clicks == 0
+                    && (!tspHasSolution || snakeSink.TotalMilliseconds <= tspSink.TotalMilliseconds);
                 if (usedSnake)
                 {
                     snakeSink.ReplayTo(sink);
@@ -1054,14 +1102,22 @@ namespace TomodachiDrawer.Core
         // TSP with Google.OrTools nuget package
         // https://developers.google.com/optimization/routing/tsp#c_1
         // It is possible for it to NOT find a solution.
-        private void FineDetailTsp(ISwitchOutput output, ColourLayer l, float timeLimitSeconds)
+        // <param name="endNear">Optional anchor the route must end next to (see
+        // PerformTSP): bucket-filled layers pass their bucket click so the
+        // outline ends adjacent to the click.</param>
+        private void FineDetailTsp(
+            ISwitchOutput output,
+            ColourLayer l,
+            float timeLimitSeconds,
+            CanvasPoint? endNear = null
+        )
         {
             // Find start point, this logic will need adjusted in time
             // when we eventually reorder layers to be the most optimal.
 
             var pointsList = l.FineDetailPoints.ToList();
 
-            var optimizedRoute = PerformTSP(pointsList, timeLimitSeconds);
+            var optimizedRoute = PerformTSP(pointsList, timeLimitSeconds, endNear);
 
             // Navigate through the optimised route.
             // A is held across consecutive points that are exactly 1 step apart (Chebyshev == 1).
@@ -1169,6 +1225,25 @@ namespace TomodachiDrawer.Core
         private int MeasureDistanceToFromCurrent(int targetX, int targetY)
         {
             return Math.Max(Math.Abs(_cursorX - targetX), Math.Abs(_cursorY - targetY));
+        }
+
+        /// <summary>Chebyshev distance from a point to the nearest point in a set
+        /// (int.MaxValue when the set is empty). Used to pick the bucket click
+        /// nearest the outline — see BuildLayerPlan's bucket anchor.</summary>
+        private static int NearestPointDistance(CanvasPoint p, List<CanvasPoint> points)
+        {
+            int best = int.MaxValue;
+            foreach (var q in points)
+            {
+                int d = Math.Max(Math.Abs(p.X - q.X), Math.Abs(p.Y - q.Y));
+                if (d < best)
+                {
+                    best = d;
+                    if (best == 0)
+                        break;
+                }
+            }
+            return best;
         }
 
         public void ConnectAndConfirmController()

@@ -35,11 +35,10 @@ namespace TomodachiDrawer.Core
 
     /// <summary>
     /// Per-type canvas table. Source of truth is chain-plan.md §5 (Bray's
-    /// measurements, Dec 12 2026). Derivation rule: center offset =
-    /// dimension/2 + 1, calibrated on Bray's measured 129 for the 256 dimension
-    /// (a naive half would be 128). If a drawing lands shifted by one cell on
-    /// hardware, the offset for that type is off by one — correct this table,
-    /// not the router.
+    /// measurements, Dec 12 2026). The center offsets are the fresh canvas
+    /// cursor position (reference only, used in log lines): since Dec 13
+    /// 2026 drawings home to (0,0) instead of routing from the center, a
+    /// shifted drawing is no longer fixed by correcting this table.
     /// </summary>
     public static class CreationTypeInfo
     {
@@ -92,19 +91,22 @@ namespace TomodachiDrawer.Core
     /// </summary>
     public static class SwitchKeyboard
     {
-        // Typing pace (Dec 13 2026): the old 25/25 ms taps could fall
-        // between the game's input polls and be missed outright, and a burst
-        // of 12 taps in ~600 ms left no time for a character to register —
-        // the whole name came out empty on hardware. D-pad 40/40, A 50/50
-        // with a 100 ms commit pause after each character. The two failure
-        // modes (keyboard not ready yet vs taps too fast to register) are
-        // indistinguishable from the symptom (zero letters), so both are
-        // hardened here and in NamePromptSettleMs.
-        private const float TypeDpadHoldMs = 40f;
-        private const float TypeDpadReleaseMs = 40f;
-        private const float TypeAHoldMs = 50f;
-        private const float TypeAReleaseMs = 50f;
-        private const float TypeCharCommitDelayMs = 100f;
+        // Typing pace (Dec 13 2026, hardened again after the second failure):
+        // Bray confirmed the keyboard model is exactly as coded — the cursor
+        // starts on '1', D-pad navigates, A types — so the two reproducible
+        // name failures ("22" for "redx", then a failed name for "blackx")
+        // are input delivery, not logic: the 40/40 ms D-pad taps that work
+        // on the canvas are too short for the menu to register reliably, and
+        // the 50/50 ms A taps get swallowed too. Menus poll differently from
+        // the canvas, so the typing holds are long (150 ms — a normal human
+        // press, well under the D-pad auto-repeat threshold) with a 300 ms
+        // commit pause after each character. Slow is fine here: a correct
+        // name beats a fast wrong one.
+        private const float TypeDpadHoldMs = 150f;
+        private const float TypeDpadReleaseMs = 150f;
+        private const float TypeAHoldMs = 150f;
+        private const float TypeAReleaseMs = 150f;
+        private const float TypeCharCommitDelayMs = 300f;
 
         private static readonly Dictionary<char, (int Row, int Col)> KeyPositions = new()
         {
@@ -210,11 +212,15 @@ namespace TomodachiDrawer.Core
     /// gets a generous wait (a few seconds is nothing next to an hour-long
     /// drawing, and a laggy menu load is what desyncs a chain).
     ///
-    /// IMPORTANT: there is deliberately NO canvas homing anywhere here. Bray
-    /// confirmed the in-game cursor can be moved OFF the canvas (and then
-    /// can't draw), so overshooting past an edge would strand it off-canvas
-    /// and silently fail the drawing. Drawings are routed from the center
-    /// instead (see CanvasDrawer.CursorStartX/Y and CreationTypeInfo).
+    /// NOTE: there is deliberately NO canvas homing anywhere in the
+    /// interlude. Homing happens at the start of each drawing instead
+    /// (DrawImage with HomeToTopLeft=true, like the single-image flow):
+    /// the fresh canvas opens with the cursor centered, and the drawer
+    /// re-grounds it at (0,0) via the toolbar before drawing. The old
+    /// center-origin routing (see CanvasDrawer.CursorStartX/Y and
+    /// CreationTypeInfo) trusted that center and put the outline ~1 cell
+    /// off on hardware, Dec 13 2026 — corner pixels fell off-canvas and
+    /// the bucket fill leaked.
     /// </summary>
     public static class ChainInterlude
     {
@@ -241,13 +247,14 @@ namespace TomodachiDrawer.Core
         /// Wait after the finish PLUS opens the name-entry keyboard, before
         /// typing starts (Switch 2 / Switch 1). Dec 13 2026: the old 1500 ms
         /// menu delay left the whole name untyped on hardware — the keyboard
-        /// was still opening when the ~600 ms typing burst ran, so every
-        /// letter was swallowed and the chain stalled with no name. 3 s gives
-        /// the keyboard time to be ready before the first key. Switch 1 is
-        /// slower everywhere, as usual.
+        /// was still opening when the typing burst ran, so every letter was
+        /// swallowed. Raised to 5 s after the second name failure the same
+        /// day: the menu is clearly slower to settle than the canvas, and a
+        /// couple of extra seconds here are nothing next to a 4-minute draw.
+        /// Switch 1 is slower everywhere, as usual.
         /// </summary>
         public static int NamePromptSettleMs(SwitchVersion version) =>
-            version == SwitchVersion.Switch1 ? 4000 : 3000;
+            version == SwitchVersion.Switch1 ? 6000 : 5000;
 
         /// <summary>Wait after accepting the autocorrect suggestion (Switch 2 / Switch 1).</summary>
         public static int AutocorrectDelayMs(SwitchVersion version) =>
@@ -387,9 +394,9 @@ namespace TomodachiDrawer.Core
         /// Start-next half — runs between drawings only, NOT after the last one.
         /// Down + Left to select "keep creating", A to the base screen, B back
         /// to the type screen, pick the next drawing's type, A for the blank
-        /// canvas. The fresh canvas opens with the cursor CENTERED — there is
-        /// no homing here; the drawing is routed from the center (the drawer
-        /// tracks the cursor from the per-type center offset).
+        /// canvas. The fresh canvas opens with the cursor centered; the next
+        /// drawing homes to (0,0) when it starts (DrawImage HomeToTopLeft),
+        /// so the cursor position here doesn't matter.
         /// </summary>
         public static void WriteStartNextHalf(
             ISwitchOutput output,

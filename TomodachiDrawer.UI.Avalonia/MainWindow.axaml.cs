@@ -1621,8 +1621,11 @@ public partial class MainWindow : Window
     /// <param name="Type">Palette House type of the canvas this drawing starts on.</param>
     /// <param name="Settings">
     /// Routing settings captured when the image was queued. HomeToTopLeft is
-    /// always false for chain items: the cursor starts centered on a fresh
-    /// canvas, and the drawer tracks it from the per-type center offset.
+    /// always true for chain items: every drawing homes to (0,0) like the
+    /// single-image flow (CanvasToolbar.HomeCanvasToTopLeft) instead of
+    /// trusting the fresh canvas cursor to sit at the per-type center
+    /// offset — Dec 13 2026, the center assumption put the outline ~1 cell
+    /// off, so corner pixels fell off-canvas and the bucket fill leaked.
     /// </param>
     /// <param name="SourcePath">Original file path (for display).</param>
     private sealed record ChainItem(
@@ -1672,8 +1675,11 @@ public partial class MainWindow : Window
                 continue; // LoadChainImageBitmap already logged the failure.
 
             var settings = GetDrawImageSettings();
-            // Chains never home: the cursor starts centered on a fresh canvas.
-            settings.HomeToTopLeft = false;
+            // Chains home like the single: every drawing re-grounds the
+            // cursor at (0,0) instead of trusting the fresh-canvas center
+            // (Dec 13 2026 — the center assumption put the outline ~1 cell
+            // off, so corner pixels fell off-canvas and the fill leaked).
+            settings.HomeToTopLeft = true;
             string name = ChainInterlude.DeriveDefaultName(
                 path,
                 _chainQueue.Select(i => i.Name),
@@ -1883,16 +1889,18 @@ public partial class MainWindow : Window
                     AppendLog(
                         $"Chain #{i + 1}/{items.Count}: drawing \"{item.Name}\" "
                             + $"({item.Image.Width}x{item.Image.Height} -> {spec.Width}x{spec.Height} "
-                            + $"{CreationTypeInfo.DisplayName(item.Type)} canvas, "
-                            + $"center {spec.CenterOffsetX}/{spec.CenterOffsetY})..."
+                            + $"{CreationTypeInfo.DisplayName(item.Type)} canvas, homing to (0,0))..."
                     );
                     using var canvasBitmap = ChainImagePrep.FitAndPadToCanvas(item.Image, spec);
 
                     var drawer = new CanvasDrawer(timingSink, version, AppendLog);
                     drawer.OnBucketDecision = bucketDecisions.Add;
-                    // The cursor starts centered on a fresh canvas; route from there.
-                    drawer.CursorStartX = spec.CenterOffsetX;
-                    drawer.CursorStartY = spec.CenterOffsetY;
+                    // Home to (0,0) like the single-image flow (Dec 13 2026):
+                    // the fresh canvas cursor is re-grounded every drawing, so
+                    // the per-type center offset is never trusted for routing.
+                    // Forced here as well as at queue time, so items queued
+                    // before this change home too.
+                    item.Settings.HomeToTopLeft = true;
                     if (i == 0)
                         drawer.ConnectAndConfirmController();
                     await drawer.DrawImage(canvasBitmap, item.Settings, token);

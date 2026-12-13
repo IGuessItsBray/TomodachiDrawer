@@ -206,6 +206,21 @@ namespace TomodachiDrawer.Core
         public static int MenuDelayMs(SwitchVersion version) =>
             version == SwitchVersion.Switch1 ? 2500 : 1500;
 
+        /// <summary>
+        /// Wait after a drawing ends, before the first PLUS of the save half
+        /// (Switch 2 / Switch 1). Dec 13 2026 pacing fix: the old 100 ms gap
+        /// let the save PLUS land on the canvas mid-drawing when the game
+        /// lagged ~25% behind the board's fixed playback over a long drawing
+        /// (~150 s behind by the end of a ~10-minute drawing on Switch 2) —
+        /// PLUS finishes the drawing, so one early PLUS poisons the whole
+        /// chain. A lagging game needs time to finish rendering the drawing
+        /// before PLUS fires; 5 s covers the residual lag once draw-phase
+        /// pacing (CanvasDrawer) keeps the game in sync. Switch 1 is slower
+        /// everywhere, as usual.
+        /// </summary>
+        public static int DrawToSaveGapMs(SwitchVersion version) =>
+            version == SwitchVersion.Switch1 ? 7500 : 5000;
+
         /// <summary>Wait after accepting the autocorrect suggestion (Switch 2 / Switch 1).</summary>
         public static int AutocorrectDelayMs(SwitchVersion version) =>
             version == SwitchVersion.Switch1 ? 1500 : 1000;
@@ -308,7 +323,10 @@ namespace TomodachiDrawer.Core
             int menuDelay = MenuDelayMs(version);
 
             output.ReleaseAll();
-            output.Delay(100);
+            // Not a token pause: this is the draw->save gap (see
+            // DrawToSaveGapMs). The drawing must be fully rendered before
+            // the first PLUS fires, or PLUS finishes it mid-drawing.
+            output.Delay(DrawToSaveGapMs(version));
 
             // Finish the drawing; opens the "What kind of thing is this?" name menu.
             output.Tap(Button.PLUS);

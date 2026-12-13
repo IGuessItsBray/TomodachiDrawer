@@ -46,6 +46,34 @@ namespace TomodachiDrawer.Core
         private double _earlyExitRateCoefficient = EarlyExitRateCoefficient;
         private int _earlyExitSolutionsDistance = EarlyExitSolutionsDistance;
 
+        /// <summary>
+        /// Draw-phase tap hold/release (Switch 2 / Switch 1). Dec 13 2026
+        /// pacing fix: at the default 25/25 ms taps the game falls ~25%
+        /// behind the board over a long drawing (~150 s behind by the end of
+        /// a ~10-minute drawing on Switch 2), i.e. it needs ~67 ms to process
+        /// each input while the board sends one every 50 ms. Pacing every
+        /// canvas input at 80 ms (Switch 2) / 100 ms (Switch 1) keeps the
+        /// game in sync instead of letting a backlog build up to the
+        /// save/bucket transitions — and the longer hold (40/50 ms vs 25 ms)
+        /// spans more of the game's input polls, so a press is less likely to
+        /// be missed outright. Applies to canvas movement and paint taps
+        /// only: menu/interlude taps stay at the 25/25 defaults (the menus
+        /// already wait seconds after each tap), and toolbar/colour-picker
+        /// navigation keeps its own delays.
+        /// </summary>
+        private float DrawTapHoldMs => _switchVersion == SwitchVersion.Switch1 ? 50f : 40f;
+
+        /// <summary>See <see cref="DrawTapHoldMs"/>.</summary>
+        private float DrawTapReleaseMs => _switchVersion == SwitchVersion.Switch1 ? 50f : 40f;
+
+        /// <summary>A D-pad tap at draw-phase pacing (see <see cref="DrawTapHoldMs"/>).</summary>
+        private void DrawTap(ISwitchOutput output, DPad dir) =>
+            output.Tap(dir, DrawTapHoldMs, DrawTapReleaseMs);
+
+        /// <summary>A button tap at draw-phase pacing (see <see cref="DrawTapHoldMs"/>).</summary>
+        private void DrawTap(ISwitchOutput output, Button btn) =>
+            output.Tap(btn, DrawTapHoldMs, DrawTapReleaseMs);
+
         /// <summary>Fired per layer once a bucket-vs-plain decision (skip or race) is made. For ui side telemetry.</summary>
         public Action<BucketRouteDecision>? OnBucketDecision { get; set; }
 
@@ -404,7 +432,7 @@ namespace TomodachiDrawer.Core
                     foreach (var point in optimizedRoute)
                     {
                         NavigateTo(sink, point);
-                        (sink as ISwitchOutput).Tap(Button.A);
+                        DrawTap(sink, Button.A);
                     }
 
                     summary.Add($"{pointCount}x{brushSize}^2");
@@ -472,7 +500,11 @@ namespace TomodachiDrawer.Core
                     _toolbar.SelectBucket(sink); // waits after selection
                     // enter paranoia mode.
                     (sink as ISwitchOutput).Tap(Button.A, 100, 75);
-                    sink.Delay(_switchVersion == SwitchVersion.Switch1 ? 600 : 400);
+                    // Not a token pause: the game is still running the flood
+                    // fill behind this click — switching back to the pen too
+                    // soon desyncs the tool state (see
+                    // CanvasToolbar.BucketClickToPenDelayMs).
+                    sink.Delay(CanvasToolbar.BucketClickToPenDelayMs(_switchVersion));
                     _toolbar.ReselectLastBrush(sink, paranoid: true); // Going back to a regular brush clears us from the lag hell.
                 }
 
@@ -921,12 +953,12 @@ namespace TomodachiDrawer.Core
                     {
                         if (goingDown)
                         {
-                            output.Tap(DPad.DOWN);
+                            DrawTap(output, DPad.DOWN);
                             _cursorY++;
                         }
                         else
                         {
-                            output.Tap(DPad.UP);
+                            DrawTap(output, DPad.UP);
                             _cursorY--;
                         }
                     }
@@ -966,7 +998,7 @@ namespace TomodachiDrawer.Core
                     if (isCurrentPoint && !holdingA)
                     {
                         output.Press(Button.A);
-                        output.Delay(25.0f);
+                        output.Delay(DrawTapHoldMs);
                         holdingA = true;
                     }
 
@@ -975,7 +1007,7 @@ namespace TomodachiDrawer.Core
                         if (holdingA)
                         {
                             output.Release(Button.A);
-                            output.Delay(25.0f);
+                            output.Delay(DrawTapReleaseMs);
                             holdingA = false;
                         }
                         break;
@@ -985,18 +1017,18 @@ namespace TomodachiDrawer.Core
                     if (holdingA && !isNextPoint)
                     {
                         output.Release(Button.A);
-                        output.Delay(25.0f);
+                        output.Delay(DrawTapReleaseMs);
                         holdingA = false;
                     }
 
                     if (goingRight)
                     {
-                        output.Tap(DPad.RIGHT);
+                        DrawTap(output, DPad.RIGHT);
                         _cursorX++;
                     }
                     else
                     {
-                        output.Tap(DPad.LEFT);
+                        DrawTap(output, DPad.LEFT);
                         _cursorX--;
                     }
                 }
@@ -1007,12 +1039,12 @@ namespace TomodachiDrawer.Core
                 {
                     if (goingDown)
                     {
-                        output.Tap(DPad.DOWN);
+                        DrawTap(output, DPad.DOWN);
                         _cursorY++;
                     }
                     else
                     {
-                        output.Tap(DPad.UP);
+                        DrawTap(output, DPad.UP);
                         _cursorY--;
                     }
                 }
@@ -1053,7 +1085,7 @@ namespace TomodachiDrawer.Core
                     if (!nextIsAdjacent)
                     {
                         output.Release(Button.A);
-                        output.Delay(25.0f);
+                        output.Delay(DrawTapReleaseMs);
                         isAHeld = false;
                     }
                     // else: next is also adjacent, keep holding
@@ -1062,13 +1094,13 @@ namespace TomodachiDrawer.Core
                 {
                     // Start of an adjacent run - press and hold.
                     output.Press(Button.A);
-                    output.Delay(25.0f);
+                    output.Delay(DrawTapHoldMs);
                     isAHeld = true;
                 }
                 else
                 {
                     // Isolated point - plain tap, no hold.
-                    output.Tap(Button.A, 25.0f, 25.0f);
+                    DrawTap(output, Button.A);
                 }
             }
         }
@@ -1089,7 +1121,7 @@ namespace TomodachiDrawer.Core
                     (false, false) => DPad.UPLEFT,
                 };
 
-                output.Tap(dir);
+                DrawTap(output, dir);
                 _cursorX += _cursorX < targetX ? 1 : -1;
                 _cursorY += _cursorY < targetY ? 1 : -1;
             }
@@ -1103,13 +1135,13 @@ namespace TomodachiDrawer.Core
         {
             while (_cursorX < targetX)
             {
-                output.Tap(DPad.RIGHT);
+                DrawTap(output, DPad.RIGHT);
                 _cursorX++;
             }
 
             while (_cursorX > targetX)
             {
-                output.Tap(DPad.LEFT);
+                DrawTap(output, DPad.LEFT);
                 _cursorX--;
             }
         }
@@ -1118,13 +1150,13 @@ namespace TomodachiDrawer.Core
         {
             while (_cursorY < targetY)
             {
-                output.Tap(DPad.DOWN);
+                DrawTap(output, DPad.DOWN);
                 _cursorY++;
             }
 
             while (_cursorY > targetY)
             {
-                output.Tap(DPad.UP);
+                DrawTap(output, DPad.UP);
                 _cursorY--;
             }
         }

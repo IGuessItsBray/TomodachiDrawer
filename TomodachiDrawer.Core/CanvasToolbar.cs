@@ -74,6 +74,27 @@ namespace TomodachiDrawer.Core
         private readonly ISwitchOutput _realOutput = output;
         private readonly SwitchVersion _switchVersion = switchVersion;
 
+        /// <summary>
+        /// Wait after the bucket tool is confirmed selected, before the fill
+        /// click lands (Switch 2 / Switch 1). Dec 13 2026 pacing fix: the old
+        /// 500 ms window fired the click while a lagging game was still
+        /// switching tools, so the fill missed entirely (black X bars left
+        /// hollow, outline perfect). The game runs a full flood fill behind
+        /// the click; give it time to settle on the tool first. Switch 1 is
+        /// slower everywhere, as usual.
+        /// </summary>
+        public static int BucketSelectToClickDelayMs(SwitchVersion version) =>
+            version == SwitchVersion.Switch1 ? 2000 : 1500;
+
+        /// <summary>
+        /// Wait after a bucket fill click, before switching back to the pen
+        /// (Switch 2 / Switch 1). Same Dec 13 2026 pacing fix: the old
+        /// 400 ms window reselected the pen while the game was still running
+        /// the fill. Switch 1 is slower everywhere, as usual.
+        /// </summary>
+        public static int BucketClickToPenDelayMs(SwitchVersion version) =>
+            version == SwitchVersion.Switch1 ? 2000 : 1500;
+
         // Grabs the current state of toolbar for restoration.
         public ToolbarState Snapshot() =>
             new(_toolbarCurrentIndex, _lastBrushColumn, _bucketSubmenuHomed);
@@ -285,7 +306,10 @@ namespace TomodachiDrawer.Core
             // Pressing A in the submenu goes straight to canvas, pressing A from the toolbar does the same
             // so only one A press ever needed.
             output.Tap(Button.A, paranoid ? 100 : 50, paranoid ? 50 : 25);
-            output.Delay(paranoid ? 750 : 500);
+            // Not a token pause: the game must have actually engaged the
+            // bucket tool before the fill click lands (see
+            // BucketSelectToClickDelayMs). Dominates the old 500/750 ms.
+            output.Delay(BucketSelectToClickDelayMs(_switchVersion));
         }
 
         public void ClearCanvas() => ClearCanvas(_realOutput);

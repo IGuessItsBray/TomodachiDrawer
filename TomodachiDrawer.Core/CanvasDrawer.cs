@@ -1208,6 +1208,28 @@ namespace TomodachiDrawer.Core
 
             var optimizedRoute = PerformTSP(pointsList, timeLimitSeconds, endNear);
 
+            // Coverage guarantee (Dec 13 2026): the TSP route has been observed
+            // to omit outline points. For the red X it dropped (127,114),
+            // (254,0) and (255,1); the (127,114) hole alone let the bucket
+            // fill leak out of the bars into the top triangle (25,284px filled
+            // instead of 12,170). A 1px hole in the outline is enough for the
+            // fill to escape, so every fine-detail point must be drawn. Any
+            // point the route missed is appended; the loop below draws it as
+            // an isolated tap (or as a run continuation when adjacent to the
+            // route end). This costs a few extra moves and may move the route
+            // end away from endNear, which only lengthens the pre-click travel
+            // slightly — a sealed outline matters more.
+            var routeSet = new HashSet<CanvasPoint>(optimizedRoute);
+            var missing = pointsList.Where(p => !routeSet.Contains(p)).ToList();
+            if (missing.Count > 0)
+            {
+                _log(
+                    $"\tTSP route omitted {missing.Count}/{pointsList.Count} outline pts; appending: "
+                        + string.Join(", ", missing)
+                );
+                optimizedRoute.AddRange(missing);
+            }
+
             // Navigate through the optimised route.
             // A is held across consecutive points that are exactly 1 step apart (Chebyshev == 1).
             // For isolated points (no adjacent neighbour) a plain Tap is used.

@@ -92,6 +92,20 @@ namespace TomodachiDrawer.Core
     /// </summary>
     public static class SwitchKeyboard
     {
+        // Typing pace (Dec 13 2026): the old 25/25 ms taps could fall
+        // between the game's input polls and be missed outright, and a burst
+        // of 12 taps in ~600 ms left no time for a character to register —
+        // the whole name came out empty on hardware. D-pad 40/40, A 50/50
+        // with a 100 ms commit pause after each character. The two failure
+        // modes (keyboard not ready yet vs taps too fast to register) are
+        // indistinguishable from the symptom (zero letters), so both are
+        // hardened here and in NamePromptSettleMs.
+        private const float TypeDpadHoldMs = 40f;
+        private const float TypeDpadReleaseMs = 40f;
+        private const float TypeAHoldMs = 50f;
+        private const float TypeAReleaseMs = 50f;
+        private const float TypeCharCommitDelayMs = 100f;
+
         private static readonly Dictionary<char, (int Row, int Col)> KeyPositions = new()
         {
             // Row 0: 1 2 3 4 5 6 7 8 9 0
@@ -159,26 +173,28 @@ namespace TomodachiDrawer.Core
                 // regular letter/digit key for this charset.
                 while (row < targetRow)
                 {
-                    output.Tap(DPad.DOWN);
+                    output.Tap(DPad.DOWN, TypeDpadHoldMs, TypeDpadReleaseMs);
                     row++;
                 }
                 while (row > targetRow)
                 {
-                    output.Tap(DPad.UP);
+                    output.Tap(DPad.UP, TypeDpadHoldMs, TypeDpadReleaseMs);
                     row--;
                 }
                 while (col < targetCol)
                 {
-                    output.Tap(DPad.RIGHT);
+                    output.Tap(DPad.RIGHT, TypeDpadHoldMs, TypeDpadReleaseMs);
                     col++;
                 }
                 while (col > targetCol)
                 {
-                    output.Tap(DPad.LEFT);
+                    output.Tap(DPad.LEFT, TypeDpadHoldMs, TypeDpadReleaseMs);
                     col--;
                 }
 
-                output.Tap(Button.A);
+                output.Tap(Button.A, TypeAHoldMs, TypeAReleaseMs);
+                // Let the character register before navigating to the next key.
+                output.Delay(TypeCharCommitDelayMs);
                 // The cursor stays on the typed key; track it for the next letter.
             }
         }
@@ -220,6 +236,18 @@ namespace TomodachiDrawer.Core
         /// </summary>
         public static int DrawToSaveGapMs(SwitchVersion version) =>
             version == SwitchVersion.Switch1 ? 7500 : 5000;
+
+        /// <summary>
+        /// Wait after the finish PLUS opens the name-entry keyboard, before
+        /// typing starts (Switch 2 / Switch 1). Dec 13 2026: the old 1500 ms
+        /// menu delay left the whole name untyped on hardware — the keyboard
+        /// was still opening when the ~600 ms typing burst ran, so every
+        /// letter was swallowed and the chain stalled with no name. 3 s gives
+        /// the keyboard time to be ready before the first key. Switch 1 is
+        /// slower everywhere, as usual.
+        /// </summary>
+        public static int NamePromptSettleMs(SwitchVersion version) =>
+            version == SwitchVersion.Switch1 ? 4000 : 3000;
 
         /// <summary>Wait after accepting the autocorrect suggestion (Switch 2 / Switch 1).</summary>
         public static int AutocorrectDelayMs(SwitchVersion version) =>
@@ -330,7 +358,9 @@ namespace TomodachiDrawer.Core
 
             // Finish the drawing; opens the "What kind of thing is this?" name menu.
             output.Tap(Button.PLUS);
-            output.Delay(menuDelay);
+            // Not the token menu delay: the keyboard needs longer to be ready
+            // than a plain confirm screen (see NamePromptSettleMs).
+            output.Delay(NamePromptSettleMs(version));
 
             SwitchKeyboard.TypeName(output, saveName);
 

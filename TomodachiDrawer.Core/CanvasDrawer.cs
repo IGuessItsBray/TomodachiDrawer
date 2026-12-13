@@ -807,7 +807,9 @@ namespace TomodachiDrawer.Core
                         // Reject uselessly small ones.
                         if (currentZone.Count >= minZoneSize)
                         {
-                            bucketClicks.Add(startNode);
+                            // Click the zone's deepest point, not the first
+                            // pixel found scanning x-then-y (see PickBucketClick).
+                            bucketClicks.Add(PickBucketClick(currentZone));
                         }
                         else
                         {
@@ -824,6 +826,93 @@ namespace TomodachiDrawer.Core
             l.BucketClicks = new HashSet<CanvasPoint>(bucketClicks);
 
             return l.BucketClicks.Count;
+        }
+
+        /// <summary>
+        /// Picks the most drift-forgiving click point for a bucket zone: the
+        /// zone pixel farthest (Chebyshev distance) from any pixel outside the
+        /// zone — the deepest point of the fillable area. The old code took
+        /// the first pixel found scanning x-then-y, which is the zone's
+        /// extreme corner: for the X test image that is (0,2), with ZERO
+        /// drift tolerance up or left (one cell of grounding error, or a
+        /// single dropped D-pad move during the ~1000-move outline, puts the
+        /// click on the outline — an invisible no-op, since the bucket then
+        /// fills the already-black outline loop — or off-canvas). The single
+        /// still works at (0,2) only because it homes to the real corner
+        /// first; the chain grounds at the assumed center (129,129), whose
+        /// ±1 uncertainty Bray's measurement cannot rule out. The deepest
+        /// point tolerates ~a dozen cells of drift in any direction (depth
+        /// 13 for the X), so the exact center value stops mattering for the
+        /// fill. Deterministic: ties break toward the zone centroid.
+        /// </summary>
+        private static CanvasPoint PickBucketClick(List<CanvasPoint> zone)
+        {
+            var inZone = new HashSet<CanvasPoint>(zone);
+
+            // Chebyshev distance transform: boundary pixels (an 8-neighbour
+            // outside the zone) are depth 1; BFS inward.
+            var dist = new Dictionary<CanvasPoint, int>(zone.Count);
+            var queue = new Queue<CanvasPoint>();
+            foreach (var p in zone)
+            {
+                bool boundary = false;
+                for (int dx = -1; dx <= 1 && !boundary; dx++)
+                    for (int dy = -1; dy <= 1 && !boundary; dy++)
+                    {
+                        if (dx == 0 && dy == 0)
+                            continue;
+                        if (!inZone.Contains(new CanvasPoint(p.X + dx, p.Y + dy)))
+                            boundary = true;
+                    }
+                if (boundary)
+                {
+                    dist[p] = 1;
+                    queue.Enqueue(p);
+                }
+            }
+
+            // A zone with no boundary cannot happen for a finite zone, but
+            // fall back to the first pixel rather than crashing.
+            if (queue.Count == 0)
+                return zone[0];
+
+            while (queue.Count > 0)
+            {
+                var c = queue.Dequeue();
+                for (int dx = -1; dx <= 1; dx++)
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        if (dx == 0 && dy == 0)
+                            continue;
+                        var n = new CanvasPoint(c.X + dx, c.Y + dy);
+                        if (!inZone.Contains(n) || dist.ContainsKey(n))
+                            continue;
+                        dist[n] = dist[c] + 1;
+                        queue.Enqueue(n);
+                    }
+            }
+
+            double cx = zone.Average(p => (double)p.X);
+            double cy = zone.Average(p => (double)p.Y);
+            CanvasPoint best = zone[0];
+            int bestD = -1;
+            foreach (var p in zone)
+            {
+                int d = dist[p];
+                if (d > bestD)
+                {
+                    bestD = d;
+                    best = p;
+                }
+                else if (d == bestD)
+                {
+                    double cur = Math.Max(Math.Abs(p.X - cx), Math.Abs(p.Y - cy));
+                    double bestCur = Math.Max(Math.Abs(best.X - cx), Math.Abs(best.Y - cy));
+                    if (cur < bestCur)
+                        best = p;
+                }
+            }
+            return best;
         }
 
         /// <summary>Takes in a ColourLayer and detects large areas that can be better drawn with stamps.</summary>

@@ -224,6 +224,12 @@ namespace TomodachiDrawer.Core
     /// </summary>
     public static class ChainInterlude
     {
+        // The name keyboard has swallowed short menu inputs on hardware. Use
+        // the same deliberate press used while typing for the two PLUS inputs
+        // that accept and submit the entered name.
+        private const float NameAcceptPlusHoldMs = 150f;
+        private const float NameAcceptPlusReleaseMs = 150f;
+
         /// <summary>Wait after a menu opens / a confirm lands (Switch 2 / Switch 1).</summary>
         public static int MenuDelayMs(SwitchVersion version) =>
             version == SwitchVersion.Switch1 ? 2500 : 1500;
@@ -256,9 +262,13 @@ namespace TomodachiDrawer.Core
         public static int NamePromptSettleMs(SwitchVersion version) =>
             version == SwitchVersion.Switch1 ? 6000 : 5000;
 
+        /// <summary>Wait after the last typed character before accepting the name.</summary>
+        public static int NameTypingSettleMs(SwitchVersion version) =>
+            version == SwitchVersion.Switch1 ? 1500 : 1000;
+
         /// <summary>Wait after accepting the autocorrect suggestion (Switch 2 / Switch 1).</summary>
         public static int AutocorrectDelayMs(SwitchVersion version) =>
-            version == SwitchVersion.Switch1 ? 1500 : 1000;
+            version == SwitchVersion.Switch1 ? 2000 : 1500;
 
         // Short pauses while moving the highlight on the "keep creating" screen.
         private const int KeepCreatingDownDelayMs = 300;
@@ -371,10 +381,14 @@ namespace TomodachiDrawer.Core
 
             SwitchKeyboard.TypeName(output, saveName);
 
-            // PLUS once accepts the autocorrect suggestion, twice submits the name.
-            output.Tap(Button.PLUS);
+            // Give the game time to finish processing the final character,
+            // then use long menu presses for both name-accept inputs. These
+            // are longer than the default 25 ms tap because name-keyboard
+            // inputs have been swallowed at the default duration on hardware.
+            output.Delay(NameTypingSettleMs(version));
+            output.Tap(Button.PLUS, NameAcceptPlusHoldMs, NameAcceptPlusReleaseMs);
             output.Delay(AutocorrectDelayMs(version));
-            output.Tap(Button.PLUS);
+            output.Tap(Button.PLUS, NameAcceptPlusHoldMs, NameAcceptPlusReleaseMs);
             output.Delay(menuDelay);
 
             // Singular/plural prompt — singular is pre-filled.
